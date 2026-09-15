@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -25,7 +28,24 @@ jobs:
           gradle-version: '8.10'
 
       - name: Build jar
-        run: gradle build --no-daemon
+        id: build
+        continue-on-error: true
+        run: |
+          gradle build --no-daemon --stacktrace > build.log 2>&1
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Commit build log
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f build.log
+          git commit -m "chore: build log [skip ci]" || echo "nothing to commit"
+          git push || echo "nothing to push"
+
+      - name: Fail job if build failed
+        if: steps.build.outputs.exit_code != '0'
+        run: exit 1
 
       - name: Upload jar artifact
         uses: actions/upload-artifact@v4
