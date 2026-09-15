@@ -1,6 +1,11 @@
 plugins {
-    kotlin("jvm") version "1.8.22"
-    kotlin("plugin.spring") version "1.8.22"
+    // NOTE: Lavalink's docs say "Kotlin 1.8.22" but that's stale for newer
+    // server/plugin-api releases. plugin-api 4.2.1 / protocol-jvm 4.2.1 are
+    // themselves built with Kotlin 2.1.20, so the plugin has to match that
+    // metadata version or compilation fails with
+    // "Module was compiled with an incompatible version of Kotlin".
+    kotlin("jvm") version "2.1.20"
+    kotlin("plugin.spring") version "2.1.20"
     id("dev.arbjerg.lavalink.gradle-plugin") version "1.1.2"
 }
 
