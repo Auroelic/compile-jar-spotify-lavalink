@@ -53,3 +53,11 @@ jobs:
           name: spotify-token-plugin
           path: build/libs/*.jar
           if-no-files-found: error
+
+      - name: Commit jar to repo
+        run: |
+          JAR=$(ls build/libs/*.jar | head -n1)
+          cp "$JAR" ./spotify-token-plugin.jar
+          git add -f spotify-token-plugin.jar
+          git commit -m "chore: publish built jar [skip ci]" || echo "nothing to commit"
+          git push || echo "nothing to push"
