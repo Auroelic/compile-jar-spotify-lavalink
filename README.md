@@ -84,36 +84,57 @@ the Lavalink API, at `GET /spotify-token`.
 
 ## Wiring it into LavaSrc
 
-In `application.yml`, point LavaSrc's custom Spotify token endpoint at this
-plugin's route:
+`/spotify-token` on Lavalink's *main* port (the one behind
+`lavalink.server.password`) is protected by Lavalink's global
+`RequestAuthorizationFilter`. That filter is a servlet Filter, so it runs
+**before** Spring MVC dispatch — earlier than any plugin `RestInterceptor`
+could act. LavaSrc's `customTokenEndpoint` HTTP client does not send an
+`Authorization` header, so a request to
+`http://localhost:<lavalink-port>/spotify-token` always gets rejected with
+`401` before `SpotifyTokenController` ever runs. A `RestInterceptor` cannot
+fix this — it only runs after routing, i.e. after the filter has already
+rejected the request.
+
+To work around this, the plugin also starts a **second, plain HTTP listener**
+on its own port (`SpotifyTokenPublicServer.kt`) — a raw JDK `HttpServer`,
+completely outside Lavalink's Undertow/servlet-filter stack. Point LavaSrc at
+*that* port instead:
 
 ```yaml
 plugins:
+  spotifytoken:
+    publicPort: 40100        # any free port; defaults to 40100 if omitted
+    publicBind: "127.0.0.1"  # keep this loopback-only, see security note below
   lavasrc:
     spotify:
-      customTokenEndpoint: "http://localhost:2333/spotify-token"
+      customTokenEndpoint: "http://localhost:40100/spotify-token"
 ```
 
-## One thing to verify on your setup
+Restart Lavalink and check the startup log for:
 
-Lavalink normally requires the `Authorization: <server password>` header on
-its REST API. Whether that requirement also applies to a plugin's own
-`@RestController` routes (like `/spotify-token`) can depend on your Lavalink
-version's security filter configuration. Test it directly first:
+```
+spotify-token-plugin: public unauthenticated token server listening on 127.0.0.1:40100 ...
+```
+
+Then verify directly (no `Authorization` header needed, and none should be
+sent):
 
 ```bash
-curl http://localhost:2333/spotify-token
+curl http://localhost:40100/spotify-token
 ```
 
-- If that returns the token JSON, you're good — LavaSrc's HTTP client can
-  call it as-is.
-- If it comes back `401 Unauthorized`, the global auth filter is catching the
-  route. In that case you'd add a `RestInterceptor` bean that allows
-  unauthenticated access to `/spotify-token`, or check whether LavaSrc's
-  config supports sending an `Authorization` header with its
-  `customTokenEndpoint` request. Happy to write that interceptor if you hit
-  this — I didn't add it up front since it depends on which behavior your
-  Lavalink version actually has.
+That should return the token JSON straight away.
+
+### Security note
+
+`SpotifyTokenPublicServer` has **no authentication by design** — that's the
+whole point, since LavaSrc's client can't send one. Keep `publicBind` on
+`127.0.0.1` so the port is only reachable from the same machine, and never
+expose it publicly or through a reverse proxy. The existing
+`GET /spotify-token` route on Lavalink's main port (via
+`SpotifyTokenController`) is still there too, still behind the normal
+`Authorization: <server password>` header, if you want an authenticated way
+to check the token manually.
 
 ## Renaming things
 
