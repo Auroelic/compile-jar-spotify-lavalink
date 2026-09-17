@@ -1,0 +1,94 @@
+package com.spotifyscraper.lavalink
+
+import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
+import com.sedmelluq.discord.lavaplayer.source.AudioSourceManager
+import com.sedmelluq.discord.lavaplayer.tools.FriendlyException
+import com.sedmelluq.discord.lavaplayer.tools.Units
+import com.sedmelluq.discord.lavaplayer.track.AudioItem
+import com.sedmelluq.discord.lavaplayer.track.AudioReference
+import com.sedmelluq.discord.lavaplayer.track.AudioTrack
+import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
+import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist
+import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
+import org.springframework.stereotype.Service
+import java.io.DataInput
+import java.io.DataOutput
+
+/**
+ * Registering this as a Spring @Service is enough for Lavalink to pick it up as
+ * an AudioSourceManager (see https://lavalink.dev/api/plugins). Meant to run
+ * alongside LavaSrc: this only handles Spotify track/album/playlist URLs and
+ * URIs via the no-auth embed-page trick, and does NOT do free-text search -
+ * leave LavaSrc (or another source) handling everything else.
+ *
+ * Config (application.yml):
+ *   plugins:
+ *     spotifyscraper:
+ *       fetch-timeout-ms: 10000
+ *       provider: "ytsearch:%QUERY%"
+ */
+@Service
+class SpotifySourceManager(
+    @Value("\${plugins.spotifyscraper.fetch-timeout-ms:10000}") fetchTimeoutMs: Long,
+    @Value("\${plugins.spotifyscraper.provider:ytsearch:%QUERY%}") private val provider: String,
+    private val playerManager: AudioPlayerManager
+) : AudioSourceManager {
+
+    companion object {
+        private val log = LoggerFactory.getLogger(SpotifySourceManager::class.java)
+
+        private val URL_REGEX =
+            Regex("""^https?://open\.spotify\.com/(?:intl-\w+/)?(track|album|playlist)/([a-zA-Z0-9]+)""")
+        private val URI_REGEX =
+            Regex("""^spotify:(track|album|playlist):([a-zA-Z0-9]+)$""")
+    }
+
+    private val client = SpotifyEmbedClient(fetchTimeoutMs)
+
+    override fun getSourceName() = "spotifyscraper"
+
+    override fun loadItem(manager: AudioPlayerManager, reference: AudioReference): AudioItem? {
+        val identifier = reference.identifier ?: return null
+        val match = URL_REGEX.find(identifier) ?: URI_REGEX.find(identifier) ?: return null
+        val type = match.groupValues[1]
+        val id = match.groupValues[2]
+
+        return try {
+            val resolved = client.resolve(type, id)
+            if (type == "track") {
+                buildTrack(resolved.tracks.first())
+            } else {
+                BasicAudioPlaylist(resolved.title, resolved.tracks.map { buildTrack(it) }, null, false)
+            }
+        } catch (e: SpotifyResolutionException) {
+            log.warn("Failed to resolve Spotify {} {}: {}", type, id, e.message)
+            throw FriendlyException(e.message, FriendlyException.Severity.COMMON, e)
+        }
+    }
+
+    private fun buildTrack(t: SpotifyTrackData): SpotifyMirroringAudioTrack {
+        val info = AudioTrackInfo(
+            t.title,
+            t.artist,
+            if (t.durationMs > 0) t.durationMs else Units.DURATION_MS_UNKNOWN,
+            t.id,
+            false,
+            "https://open.spotify.com/track/${t.id}"
+        )
+        return SpotifyMirroringAudioTrack(info, provider, playerManager, this)
+    }
+
+    override fun isTrackEncodable(track: AudioTrack) = true
+
+    override fun encodeTrack(track: AudioTrack, output: DataOutput) {
+        // No extra fields beyond the standard AudioTrackInfo - Lavaplayer's
+        // default encoder already persists those. Nothing to add here.
+    }
+
+    override fun decodeTrack(trackInfo: AudioTrackInfo, input: DataInput): AudioTrack {
+        return SpotifyMirroringAudioTrack(trackInfo, provider, playerManager, this)
+    }
+
+    override fun shutdown() {}
+}

@@ -1,13 +1,11 @@
-name: Build plugin jar
+name: Build Plugin
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
   workflow_dispatch:
-
-permissions:
-  contents: write
 
 jobs:
   build:
@@ -22,42 +20,26 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # Repo ini sengaja tidak menyertakan gradlew/gradle-wrapper.jar (binary),
+      # jadi Gradle-nya di-install langsung lewat action resmi ini.
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.10'
+          gradle-version: '8.7'
+          cache-read-only: false
 
-      - name: Build jar
-        id: build
-        continue-on-error: true
-        run: |
-          gradle build --no-daemon --stacktrace > build.log 2>&1
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+      - name: Build plugin jar
+        run: gradle jar --no-daemon --stacktrace
 
-      - name: Commit build log
-        if: always()
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f build.log
-          git commit -m "chore: build log [skip ci]" || echo "nothing to commit"
-          git push || echo "nothing to push"
-
-      - name: Fail job if build failed
-        if: steps.build.outputs.exit_code != '0'
-        run: exit 1
-
-      - name: Upload jar artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: spotify-token-plugin
+          name: spotify-scraper-plugin
           path: build/libs/*.jar
           if-no-files-found: error
 
-      - name: Commit jar to repo
-        run: |
-          JAR=$(ls build/libs/*.jar | head -n1)
-          cp "$JAR" ./spotify-token-plugin.jar
-          git add -f spotify-token-plugin.jar
-          git commit -m "chore: publish built jar [skip ci]" || echo "nothing to commit"
-          git push || echo "nothing to push"
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/libs/*.jar
