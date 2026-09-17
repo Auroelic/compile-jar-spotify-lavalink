@@ -22,6 +22,11 @@ dependencies {
     // Jackson sudah dibawa oleh Lavalink sendiri (lewat Spring Boot web starter),
     // jadi cukup compileOnly biar nggak dobel/bentrok versi pas di-bundle ke jar.
     compileOnly("com.fasterxml.jackson.core:jackson-databind:2.17.1")
+
+    // kotlinx-serialization-json juga sudah dibawa runtime oleh Lavalink server
+    // (dipakai oleh dev.arbjerg.lavalink:protocol, termasuk AudioPluginInfoModifier
+    // API), jadi cukup compileOnly di sini juga.
+    compileOnly("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
 }
 
 kotlin {

@@ -22,6 +22,9 @@ import java.util.concurrent.TimeUnit
  */
 class SpotifyMirroringAudioTrack(
     trackInfo: AudioTrackInfo,
+    // Lavaplayer's AudioTrackInfo has no slot for this, so it's carried here instead
+    // and surfaced separately via SpotifyPluginInfoModifier (pluginInfo.artistUrl).
+    val artistUrl: String?,
     private val provider: String,
     private val playerManager: AudioPlayerManager,
     private val sourceManager: AudioSourceManager
@@ -76,7 +79,7 @@ class SpotifyMirroringAudioTrack(
     }
 
     override fun makeShallowClone(): AudioTrack =
-        SpotifyMirroringAudioTrack(meta, provider, playerManager, sourceManager)
+        SpotifyMirroringAudioTrack(meta, artistUrl, provider, playerManager, sourceManager)
 
     override fun getSourceManager(): AudioSourceManager = sourceManager
 }

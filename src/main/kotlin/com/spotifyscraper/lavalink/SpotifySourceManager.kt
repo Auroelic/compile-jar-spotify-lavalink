@@ -79,18 +79,22 @@ class SpotifySourceManager(
             artworkUrl,
             null
         )
-        return SpotifyMirroringAudioTrack(info, provider, playerManager, this)
+        return SpotifyMirroringAudioTrack(info, t.artistUrl, provider, playerManager, this)
     }
 
     override fun isTrackEncodable(track: AudioTrack) = true
 
     override fun encodeTrack(track: AudioTrack, output: DataOutput) {
-        // No extra fields beyond the standard AudioTrackInfo - Lavaplayer's
-        // default encoder already persists those. Nothing to add here.
+        // artistUrl has no slot in the standard AudioTrackInfo encoding, so it needs
+        // its own field here - otherwise it's lost the moment a track round-trips
+        // through an encoded track string (e.g. queued via the REST API).
+        val artistUrl = (track as? SpotifyMirroringAudioTrack)?.artistUrl
+        output.writeUTF(artistUrl ?: "")
     }
 
     override fun decodeTrack(trackInfo: AudioTrackInfo, input: DataInput): AudioTrack {
-        return SpotifyMirroringAudioTrack(trackInfo, provider, playerManager, this)
+        val artistUrl = input.readUTF().ifEmpty { null }
+        return SpotifyMirroringAudioTrack(trackInfo, artistUrl, provider, playerManager, this)
     }
 
     override fun shutdown() {}

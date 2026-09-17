@@ -19,6 +19,7 @@ data class SpotifyTrackData(
     val id: String,
     val title: String,
     val artist: String,
+    val artistUrl: String?,
     val durationMs: Long
 )
 
@@ -120,6 +121,7 @@ class SpotifyEmbedClient(private val timeoutMs: Long) {
                     id = uri.substringAfterLast(':'),
                     title = item.get("title")?.asText() ?: "Unknown title",
                     artist = item.get("subtitle")?.asText() ?: "Unknown artist",
+                    artistUrl = extractArtistUrl(item),
                     durationMs = item.get("duration")?.asLong() ?: 0L
                 )
             }
@@ -149,5 +151,46 @@ class SpotifyEmbedClient(private val timeoutMs: Long) {
             .maxByOrNull { it.path("width").asInt(0) }
             ?.get("url")
             ?.asText()
+    }
+
+    /**
+     * Extracts the artist's Spotify URL from a track-list item (or entity) node.
+     * The embed page's __NEXT_DATA__ shape isn't fully stable/documented, so this
+     * tries several layers before giving up:
+     *   1. artists[0].uri            -> "spotify:artist:ID"  (most common shape)
+     *   2. artists[0].id             -> raw ID, no scheme
+     *   3. artists[0].external_urls.spotify -> already a full URL
+     *   4. artist.uri / artist.id    -> singular "artist" object instead of array
+     * Returns null (never throws) if none of these are present, so a missing
+     * artist URL degrades gracefully instead of failing the whole resolution.
+     */
+    private fun extractArtistUrl(node: JsonNode): String? {
+        val artistsArr = node.path("artists")
+        if (artistsArr.isArray && artistsArr.size() > 0) {
+            val first = artistsArr[0]
+            spotifyArtistUriToUrl(first.get("uri")?.asText())?.let { return it }
+            first.get("id")?.asText()?.takeIf { it.isNotBlank() }?.let {
+                return "https://open.spotify.com/artist/$it"
+            }
+            first.path("external_urls").get("spotify")?.asText()?.takeIf { it.isNotBlank() }?.let {
+                return it
+            }
+        }
+
+        val artistNode = node.path("artist")
+        if (!artistNode.isMissingNode && !artistNode.isNull) {
+            spotifyArtistUriToUrl(artistNode.get("uri")?.asText())?.let { return it }
+            artistNode.get("id")?.asText()?.takeIf { it.isNotBlank() }?.let {
+                return "https://open.spotify.com/artist/$it"
+            }
+        }
+
+        return null
+    }
+
+    private fun spotifyArtistUriToUrl(uri: String?): String? {
+        if (uri == null) return null
+        val match = Regex("""^spotify:artist:([a-zA-Z0-9]+)$""").find(uri) ?: return null
+        return "https://open.spotify.com/artist/${match.groupValues[1]}"
     }
 }
