@@ -27,6 +27,7 @@ data class SpotifyResolved(
     val id: String,
     val title: String,
     val author: String,
+    val imageUrl: String?,
     val tracks: List<SpotifyTrackData>
 )
 
@@ -109,6 +110,8 @@ class SpotifyEmbedClient(private val timeoutMs: Long) {
             }
             ?: "Unknown artist"
 
+        val imageUrl = extractBestImageUrl(entity.path("coverArt"))
+
         val trackListNode = entity.path("trackList")
         val tracks = if (trackListNode.isArray) {
             trackListNode.mapNotNull { item ->
@@ -128,6 +131,23 @@ class SpotifyEmbedClient(private val timeoutMs: Long) {
             throw SpotifyResolutionException("No playable tracks found for $type/$id")
         }
 
-        return SpotifyResolved(type = type, id = id, title = title, author = author, tracks = tracks)
+        return SpotifyResolved(type = type, id = id, title = title, author = author, imageUrl = imageUrl, tracks = tracks)
+    }
+
+    /**
+     * Spotify's embed page exposes cover art as a "sources" array of
+     * {url, width, height} at different resolutions (e.g. under coverArt,
+     * or album.coverArt for track-level entities). Picks the highest-resolution
+     * one available; returns null if the node has no usable sources.
+     */
+    private fun extractBestImageUrl(coverArtNode: JsonNode): String? {
+        val sources = coverArtNode.path("sources")
+        if (!sources.isArray || sources.size() == 0) return null
+
+        return sources
+            .filter { it.has("url") }
+            .maxByOrNull { it.path("width").asInt(0) }
+            ?.get("url")
+            ?.asText()
     }
 }

@@ -58,9 +58,9 @@ class SpotifySourceManager(
         return try {
             val resolved = client.resolve(type, id)
             if (type == "track") {
-                buildTrack(resolved.tracks.first())
+                buildTrack(resolved.tracks.first(), resolved.imageUrl)
             } else {
-                BasicAudioPlaylist(resolved.title, resolved.tracks.map { buildTrack(it) }, null, false)
+                BasicAudioPlaylist(resolved.title, resolved.tracks.map { buildTrack(it, resolved.imageUrl) }, null, false)
             }
         } catch (e: SpotifyResolutionException) {
             log.warn("Failed to resolve Spotify {} {}: {}", type, id, e.message)
@@ -68,14 +68,16 @@ class SpotifySourceManager(
         }
     }
 
-    private fun buildTrack(t: SpotifyTrackData): SpotifyMirroringAudioTrack {
+    private fun buildTrack(t: SpotifyTrackData, artworkUrl: String?): SpotifyMirroringAudioTrack {
         val info = AudioTrackInfo(
             t.title,
             t.artist,
             if (t.durationMs > 0) t.durationMs else Units.DURATION_MS_UNKNOWN,
             t.id,
             false,
-            "https://open.spotify.com/track/${t.id}"
+            "https://open.spotify.com/track/${t.id}",
+            artworkUrl,
+            null
         )
         return SpotifyMirroringAudioTrack(info, provider, playerManager, this)
     }
