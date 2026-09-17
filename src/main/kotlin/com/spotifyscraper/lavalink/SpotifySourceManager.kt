@@ -11,6 +11,7 @@ import com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
 import com.sedmelluq.discord.lavaplayer.track.BasicAudioPlaylist
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
+import org.springframework.context.annotation.Lazy
 import org.springframework.stereotype.Service
 import java.io.DataInput
 import java.io.DataOutput
@@ -32,7 +33,7 @@ import java.io.DataOutput
 class SpotifySourceManager(
     @Value("\${plugins.spotifyscraper.fetch-timeout-ms:10000}") fetchTimeoutMs: Long,
     @Value("\${plugins.spotifyscraper.provider:ytsearch:%QUERY%}") private val provider: String,
-    private val playerManager: AudioPlayerManager
+    @Lazy private val playerManager: AudioPlayerManager
 ) : AudioSourceManager {
 
     companion object {
