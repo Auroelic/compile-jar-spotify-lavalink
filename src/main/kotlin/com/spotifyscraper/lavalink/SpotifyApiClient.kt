@@ -3,6 +3,7 @@ package com.spotifyscraper.lavalink
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.net.URI
+import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
@@ -32,26 +33,22 @@ data class SpotifyResolved(
 )
 
 /**
- * Resolves Spotify track/album/playlist URLs using the *real* Spotify Web API,
- * authenticated with a short-lived anonymous access token minted from
- * Spotify's own embed page (see [SpotifyTokenProvider]) - the same trick a
- * LavaSrc customTokenEndpoint sidecar provides, done in-process here instead.
+ * Resolves Spotify track/album/playlist URLs using two different strategies
+ * depending on resource type:
  *
- * This replaces the previous approach of scraping track data straight out of
- * the embed page's __NEXT_DATA__ blob (props.pageProps.state.data.entity...),
- * which is undocumented, frontend-only JSON that Spotify can and does change
- * without notice (this is what previously broke with "No playable tracks
- * found" errors). The Web API's response shape below is documented and
- * stable: https://developer.spotify.com/documentation/web-api
+ * - TRACK: goes through the real Spotify Web API (v1/tracks/{id}), authenticated
+ *   with a short-lived anonymous access token minted from Spotify's embed page
+ *   (see [SpotifyTokenProvider]). A standalone track's embed page stopped
+ *   reliably exposing a populated trackList in __NEXT_DATA__, which is what
+ *   broke the old scraper ("No playable tracks found" for every track), so
+ *   tracks need the documented, stable Web API instead.
  *
- * Playlists are capped at PLAYLIST_TRACK_LIMIT tracks per resolve (a single
- * page) - larger playlists aren't fully expanded yet.
+ * - ALBUM / PLAYLIST: scraped directly from the embed page's __NEXT_DATA__
+ *   blob (props.pageProps.state.data.entity.trackList) - these embed pages
+ *   are themselves a rendered track list and keep working fine, so there's no
+ *   need to spend extra Web API calls (and extra 429 risk) on them.
  */
 class SpotifyApiClient(private val timeoutMs: Long) {
-
-    companion object {
-        private const val PLAYLIST_TRACK_LIMIT = 100
-    }
 
     private val mapper = ObjectMapper()
     private val tokenProvider = SpotifyTokenProvider(timeoutMs)
@@ -61,20 +58,26 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build()
 
+    private val nextDataRegex =
+        Regex("""<script[^>]+id="__NEXT_DATA__"[^>]*>([\s\S]*?)</script>""")
+
     fun resolve(type: String, id: String): SpotifyResolved {
         return when (type) {
-            "track" -> resolveTrack(id)
-            "album" -> resolveAlbum(id)
-            "playlist" -> resolvePlaylist(id)
+            "track" -> resolveTrackViaApi(id)
+            "album", "playlist" -> resolveViaEmbedScraping(type, id)
             else -> throw SpotifyResolutionException("Unsupported Spotify resource type: $type")
         }
     }
 
-    private fun resolveTrack(id: String): SpotifyResolved {
+    // ===================================================================
+    // TRACK: real Web API, authenticated with a fresh anonymous token
+    // ===================================================================
+
+    private fun resolveTrackViaApi(id: String): SpotifyResolved {
         val track = apiGet("https://api.spotify.com/v1/tracks/$id")
-        val trackData = parseTrackNode(track)
+        val trackData = parseApiTrackNode(track)
             ?: throw SpotifyResolutionException("No playable tracks found for track/$id")
-        val imageUrl = extractBestImageUrl(track.path("album").path("images"))
+        val imageUrl = extractBestImageUrlFromApi(track.path("album").path("images"))
         return SpotifyResolved(
             type = "track",
             id = id,
@@ -85,59 +88,7 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         )
     }
 
-    private fun resolveAlbum(id: String): SpotifyResolved {
-        val album = apiGet("https://api.spotify.com/v1/albums/$id")
-        val title = album.path("name").asText("Unknown album")
-        val author = firstArtistName(album.path("artists")) ?: "Unknown artist"
-        val imageUrl = extractBestImageUrl(album.path("images"))
-
-        val items = album.path("tracks").path("items")
-        val tracks = if (items.isArray) items.mapNotNull { parseTrackNode(it) } else emptyList()
-
-        if (tracks.isEmpty()) {
-            throw SpotifyResolutionException("No playable tracks found for album/$id")
-        }
-
-        return SpotifyResolved(
-            type = "album",
-            id = id,
-            title = title,
-            author = author,
-            imageUrl = imageUrl,
-            tracks = tracks
-        )
-    }
-
-    private fun resolvePlaylist(id: String): SpotifyResolved {
-        val meta = apiGet("https://api.spotify.com/v1/playlists/$id?fields=name,owner.display_name,images")
-        val title = meta.path("name").asText("Unknown playlist")
-        val author = meta.path("owner").path("display_name").asText("Unknown")
-        val imageUrl = extractBestImageUrl(meta.path("images"))
-
-        val tracksResponse = apiGet("https://api.spotify.com/v1/playlists/$id/tracks?limit=$PLAYLIST_TRACK_LIMIT")
-        val items = tracksResponse.path("items")
-        val tracks = if (items.isArray) {
-            items.mapNotNull { item ->
-                val trackNode = item.path("track")
-                if (trackNode.isMissingNode || trackNode.isNull) null else parseTrackNode(trackNode)
-            }
-        } else emptyList()
-
-        if (tracks.isEmpty()) {
-            throw SpotifyResolutionException("No playable tracks found for playlist/$id")
-        }
-
-        return SpotifyResolved(
-            type = "playlist",
-            id = id,
-            title = title,
-            author = author,
-            imageUrl = imageUrl,
-            tracks = tracks
-        )
-    }
-
-    private fun parseTrackNode(node: JsonNode): SpotifyTrackData? {
+    private fun parseApiTrackNode(node: JsonNode): SpotifyTrackData? {
         if (node.isMissingNode || node.isNull) return null
         val id = node.get("id")?.asText() ?: return null
         val title = node.path("name").asText("Unknown title")
@@ -156,7 +107,7 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         return joined.ifBlank { null }
     }
 
-    private fun extractBestImageUrl(imagesNode: JsonNode): String? {
+    private fun extractBestImageUrlFromApi(imagesNode: JsonNode): String? {
         if (!imagesNode.isArray || imagesNode.size() == 0) return null
         return imagesNode
             .filter { it.has("url") }
@@ -187,6 +138,9 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         if (response.statusCode() == 401) {
             throw SpotifyResolutionException("Spotify API rejected the anonymous token (401) for $url")
         }
+        if (response.statusCode() == 429) {
+            throw SpotifyResolutionException("Spotify API rate-limited us (429) for $url")
+        }
         if (response.statusCode() !in 200..299) {
             throw SpotifyResolutionException("Spotify API returned HTTP ${response.statusCode()} for $url")
         }
@@ -196,5 +150,150 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         } catch (e: Exception) {
             throw SpotifyResolutionException("Failed to parse Spotify API response: ${e.message}")
         }
+    }
+
+    // ===================================================================
+    // ALBUM / PLAYLIST: scrape the embed page's __NEXT_DATA__ directly
+    // ===================================================================
+
+    private fun resolveViaEmbedScraping(type: String, id: String): SpotifyResolved {
+        val url = "https://open.spotify.com/embed/$type/${URLEncoder.encode(id, "UTF-8")}"
+
+        val request = HttpRequest.newBuilder(URI.create(url))
+            .timeout(Duration.ofMillis(timeoutMs))
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .GET()
+            .build()
+
+        val response: HttpResponse<String> = try {
+            httpClient.send(request, HttpResponse.BodyHandlers.ofString())
+        } catch (e: Exception) {
+            throw SpotifyResolutionException("Network error fetching Spotify embed page: ${e.message}")
+        }
+
+        if (response.statusCode() == 404) {
+            throw SpotifyResolutionException("Resource not found on Spotify: $type/$id")
+        }
+        if (response.statusCode() !in 200..299) {
+            throw SpotifyResolutionException("Spotify returned HTTP ${response.statusCode()} for $type/$id")
+        }
+
+        val html = response.body()
+        val match = nextDataRegex.find(html)
+            ?: throw SpotifyResolutionException(
+                "__NEXT_DATA__ not found in embed page (Spotify may have changed the page " +
+                    "structure, or served an interstitial/consent page)"
+            )
+
+        val root: JsonNode = try {
+            mapper.readTree(match.groupValues[1])
+        } catch (e: Exception) {
+            throw SpotifyResolutionException("Failed to parse __NEXT_DATA__ JSON: ${e.message}")
+        }
+
+        val entity = root.at("/props/pageProps/state/data/entity")
+        if (entity.isMissingNode || entity.isNull) {
+            throw SpotifyResolutionException(
+                "Entity not found in page data (resource may be private, region-locked, or removed)"
+            )
+        }
+
+        val title = entity.get("name")?.asText()
+            ?: entity.get("title")?.asText()
+            ?: "Unknown title"
+
+        val author = entity.get("subtitle")?.asText()
+            ?: entity.path("artists").let { arr ->
+                if (arr.isArray && arr.size() > 0) arr[0].path("name").asText(null) else null
+            }
+            ?: "Unknown artist"
+
+        val imageUrl = extractBestImageUrlFromEmbed(entity.path("coverArt"))
+
+        val trackListNode = entity.path("trackList")
+        val tracks = if (trackListNode.isArray) {
+            trackListNode.mapNotNull { item ->
+                val uri = item.get("uri")?.asText() ?: return@mapNotNull null
+                SpotifyTrackData(
+                    id = uri.substringAfterLast(':'),
+                    title = item.get("title")?.asText() ?: "Unknown title",
+                    artist = item.get("subtitle")?.asText() ?: "Unknown artist",
+                    artistUrl = extractArtistUrlFromEmbed(item),
+                    durationMs = item.get("duration")?.asLong() ?: 0L
+                )
+            }
+        } else {
+            emptyList()
+        }
+
+        if (tracks.isEmpty()) {
+            throw SpotifyResolutionException("No playable tracks found for $type/$id")
+        }
+
+        return SpotifyResolved(type = type, id = id, title = title, author = author, imageUrl = imageUrl, tracks = tracks)
+    }
+
+    /**
+     * Spotify's embed page exposes cover art as a "sources" array of
+     * {url, width, height} at different resolutions under coverArt.
+     * Picks the highest-resolution one available; returns null if the node
+     * has no usable sources.
+     */
+    private fun extractBestImageUrlFromEmbed(coverArtNode: JsonNode): String? {
+        val sources = coverArtNode.path("sources")
+        if (!sources.isArray || sources.size() == 0) return null
+
+        return sources
+            .filter { it.has("url") }
+            .maxByOrNull { it.path("width").asInt(0) }
+            ?.get("url")
+            ?.asText()
+    }
+
+    /**
+     * Extracts the artist's Spotify URL from a track-list item node. The
+     * embed page's __NEXT_DATA__ shape isn't fully stable/documented, so
+     * this tries several layers before giving up:
+     *   1. artists[0].uri                   -> "spotify:artist:ID" (most common)
+     *   2. artists[0].id                    -> raw ID, no scheme
+     *   3. artists[0].external_urls.spotify -> already a full URL
+     *   4. artist.uri / artist.id           -> singular "artist" object instead of array
+     * Returns null (never throws) if none of these are present, so a missing
+     * artist URL degrades gracefully instead of failing the whole resolution.
+     */
+    private fun extractArtistUrlFromEmbed(node: JsonNode): String? {
+        val artistsArr = node.path("artists")
+        if (artistsArr.isArray && artistsArr.size() > 0) {
+            val first = artistsArr[0]
+            spotifyArtistUriToUrl(first.get("uri")?.asText())?.let { return it }
+            first.get("id")?.asText()?.takeIf { it.isNotBlank() }?.let {
+                return "https://open.spotify.com/artist/$it"
+            }
+            first.path("external_urls").get("spotify")?.asText()?.takeIf { it.isNotBlank() }?.let {
+                return it
+            }
+        }
+
+        val artistNode = node.path("artist")
+        if (!artistNode.isMissingNode && !artistNode.isNull) {
+            spotifyArtistUriToUrl(artistNode.get("uri")?.asText())?.let { return it }
+            artistNode.get("id")?.asText()?.takeIf { it.isNotBlank() }?.let {
+                return "https://open.spotify.com/artist/$it"
+            }
+        }
+
+        return null
+    }
+
+    private fun spotifyArtistUriToUrl(uri: String?): String? {
+        if (uri == null) return null
+        val match = Regex("""^spotify:artist:([a-zA-Z0-9]+)$""").find(uri) ?: return null
+        return "https://open.spotify.com/artist/${match.groupValues[1]}"
     }
 }
