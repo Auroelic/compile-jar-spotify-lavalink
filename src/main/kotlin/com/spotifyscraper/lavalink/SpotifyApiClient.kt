@@ -2,6 +2,7 @@ package com.spotifyscraper.lavalink
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.slf4j.LoggerFactory
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
@@ -20,6 +21,7 @@ data class SpotifyTrackData(
     val title: String,
     val artist: String,
     val artistUrl: String?,
+    val imageUrl: String?,
     val durationMs: Long
 )
 
@@ -43,12 +45,33 @@ data class SpotifyResolved(
  *   broke the old scraper ("No playable tracks found" for every track), so
  *   tracks need the documented, stable Web API instead.
  *
- * - ALBUM / PLAYLIST: scraped directly from the embed page's __NEXT_DATA__
- *   blob (props.pageProps.state.data.entity.trackList) - these embed pages
- *   are themselves a rendered track list and keep working fine, so there's no
- *   need to spend extra Web API calls (and extra 429 risk) on them.
+ * - ALBUM / PLAYLIST: the track order/titles/durations are scraped directly
+ *   from the embed page's __NEXT_DATA__ blob
+ *   (props.pageProps.state.data.entity.trackList) - these embed pages are
+ *   themselves a rendered track list and keep working fine. HOWEVER that
+ *   trackList only ever exposes name/subtitle/duration/uri per item - no
+ *   structured per-artist URL and no per-track cover art (confirmed against
+ *   other embed-scraping tools' output shape, e.g. microlinkhq/spotify-url-info's
+ *   toTrack()), so every track in an album/playlist would otherwise show the
+ *   *album/playlist's* cover instead of its own, and no clickable artist link.
+ *
+ *   To fill that in without paying one Web API call per track (which is what
+ *   caused the original 429s), the scraped track ids are enriched with a
+ *   *single* batched call to GET /v1/tracks?ids=... (Spotify allows up to 50
+ *   ids per call) per ENRICH_BATCH_SIZE-sized chunk - e.g. a 200-track
+ *   playlist costs 4 extra API calls total, not 200. If enrichment fails for
+ *   any reason (network error, 429, etc.), resolution still succeeds with the
+ *   scraped title/artist/duration and falls back to the album/playlist cover
+ *   for imageUrl and no artistUrl, rather than failing the whole thing.
  */
 class SpotifyApiClient(private val timeoutMs: Long) {
+
+    companion object {
+        private val log = LoggerFactory.getLogger(SpotifyApiClient::class.java)
+
+        // Spotify's GET /v1/tracks?ids= endpoint accepts at most 50 ids per call.
+        private const val ENRICH_BATCH_SIZE = 50
+    }
 
     private val mapper = ObjectMapper()
     private val tokenProvider = SpotifyTokenProvider(timeoutMs)
@@ -77,13 +100,12 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         val track = apiGet("https://api.spotify.com/v1/tracks/$id")
         val trackData = parseApiTrackNode(track)
             ?: throw SpotifyResolutionException("No playable tracks found for track/$id")
-        val imageUrl = extractBestImageUrlFromApi(track.path("album").path("images"))
         return SpotifyResolved(
             type = "track",
             id = id,
             title = trackData.title,
             author = trackData.artist,
-            imageUrl = imageUrl,
+            imageUrl = trackData.imageUrl,
             tracks = listOf(trackData)
         )
     }
@@ -97,8 +119,16 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         val artistUrl = if (artistsNode.isArray && artistsNode.size() > 0) {
             artistsNode[0].path("external_urls").path("spotify").asText(null)
         } else null
+        val imageUrl = extractBestImageUrlFromApi(node.path("album").path("images"))
         val durationMs = node.path("duration_ms").asLong(0L)
-        return SpotifyTrackData(id = id, title = title, artist = artist, artistUrl = artistUrl, durationMs = durationMs)
+        return SpotifyTrackData(
+            id = id,
+            title = title,
+            artist = artist,
+            artistUrl = artistUrl,
+            imageUrl = imageUrl,
+            durationMs = durationMs
+        )
     }
 
     private fun firstArtistName(artistsNode: JsonNode): String? {
@@ -153,7 +183,8 @@ class SpotifyApiClient(private val timeoutMs: Long) {
     }
 
     // ===================================================================
-    // ALBUM / PLAYLIST: scrape the embed page's __NEXT_DATA__ directly
+    // ALBUM / PLAYLIST: scrape the embed page's __NEXT_DATA__, then enrich
+    // with per-track artist URL + cover art via a batched Web API call
     // ===================================================================
 
     private fun resolveViaEmbedScraping(type: String, id: String): SpotifyResolved {
@@ -214,17 +245,18 @@ class SpotifyApiClient(private val timeoutMs: Long) {
             }
             ?: "Unknown artist"
 
-        val imageUrl = extractBestImageUrlFromEmbed(entity.path("coverArt"))
+        val fallbackImageUrl = extractBestImageUrlFromEmbed(entity.path("coverArt"))
 
         val trackListNode = entity.path("trackList")
-        val tracks = if (trackListNode.isArray) {
+        var tracks = if (trackListNode.isArray) {
             trackListNode.mapNotNull { item ->
                 val uri = item.get("uri")?.asText() ?: return@mapNotNull null
                 SpotifyTrackData(
                     id = uri.substringAfterLast(':'),
                     title = item.get("title")?.asText() ?: "Unknown title",
                     artist = item.get("subtitle")?.asText() ?: "Unknown artist",
-                    artistUrl = extractArtistUrlFromEmbed(item),
+                    artistUrl = null, // not present in the embed page's trackList items - filled in below
+                    imageUrl = null,  // ditto - the album/playlist's own cover is used as a fallback
                     durationMs = item.get("duration")?.asLong() ?: 0L
                 )
             }
@@ -236,7 +268,56 @@ class SpotifyApiClient(private val timeoutMs: Long) {
             throw SpotifyResolutionException("No playable tracks found for $type/$id")
         }
 
-        return SpotifyResolved(type = type, id = id, title = title, author = author, imageUrl = imageUrl, tracks = tracks)
+        tracks = try {
+            enrichTracksViaApi(tracks)
+        } catch (e: Exception) {
+            // Enrichment is a nice-to-have (per-track artist URL + cover art) on top of
+            // scraping, which already gave us a fully playable track list - don't fail
+            // the whole resolve just because the enrichment call had trouble.
+            log.warn("Failed to enrich {} {} tracks with per-track Spotify API data: {}", type, id, e.message)
+            tracks
+        }
+
+        return SpotifyResolved(
+            type = type,
+            id = id,
+            title = title,
+            author = author,
+            imageUrl = fallbackImageUrl,
+            tracks = tracks
+        )
+    }
+
+    /**
+     * Fills in artistUrl + imageUrl for scraped tracks via one batched
+     * GET /v1/tracks?ids=... call per ENRICH_BATCH_SIZE-sized chunk, using a
+     * fresh anonymous token per chunk. Falls back to the original (scraped)
+     * entry for any track missing from a batch's response (e.g. an id Spotify
+     * couldn't resolve) instead of dropping it.
+     */
+    private fun enrichTracksViaApi(tracks: List<SpotifyTrackData>): List<SpotifyTrackData> {
+        val enrichedById = HashMap<String, SpotifyTrackData>(tracks.size)
+
+        for (chunk in tracks.chunked(ENRICH_BATCH_SIZE)) {
+            val ids = chunk.joinToString(",") { it.id }
+            val response = apiGet("https://api.spotify.com/v1/tracks?ids=$ids")
+            val apiTracks = response.path("tracks")
+            if (!apiTracks.isArray) continue
+
+            // Response order matches the ids= order 1:1, with null entries for
+            // ids Spotify couldn't resolve - zip against our chunk to match them up.
+            chunk.zip(apiTracks).forEach { (original, apiTrackNode) ->
+                val parsed = parseApiTrackNode(apiTrackNode)
+                if (parsed != null) {
+                    enrichedById[original.id] = original.copy(
+                        artistUrl = parsed.artistUrl,
+                        imageUrl = parsed.imageUrl
+                    )
+                }
+            }
+        }
+
+        return tracks.map { enrichedById[it.id] ?: it }
     }
 
     /**
@@ -254,46 +335,5 @@ class SpotifyApiClient(private val timeoutMs: Long) {
             .maxByOrNull { it.path("width").asInt(0) }
             ?.get("url")
             ?.asText()
-    }
-
-    /**
-     * Extracts the artist's Spotify URL from a track-list item node. The
-     * embed page's __NEXT_DATA__ shape isn't fully stable/documented, so
-     * this tries several layers before giving up:
-     *   1. artists[0].uri                   -> "spotify:artist:ID" (most common)
-     *   2. artists[0].id                    -> raw ID, no scheme
-     *   3. artists[0].external_urls.spotify -> already a full URL
-     *   4. artist.uri / artist.id           -> singular "artist" object instead of array
-     * Returns null (never throws) if none of these are present, so a missing
-     * artist URL degrades gracefully instead of failing the whole resolution.
-     */
-    private fun extractArtistUrlFromEmbed(node: JsonNode): String? {
-        val artistsArr = node.path("artists")
-        if (artistsArr.isArray && artistsArr.size() > 0) {
-            val first = artistsArr[0]
-            spotifyArtistUriToUrl(first.get("uri")?.asText())?.let { return it }
-            first.get("id")?.asText()?.takeIf { it.isNotBlank() }?.let {
-                return "https://open.spotify.com/artist/$it"
-            }
-            first.path("external_urls").get("spotify")?.asText()?.takeIf { it.isNotBlank() }?.let {
-                return it
-            }
-        }
-
-        val artistNode = node.path("artist")
-        if (!artistNode.isMissingNode && !artistNode.isNull) {
-            spotifyArtistUriToUrl(artistNode.get("uri")?.asText())?.let { return it }
-            artistNode.get("id")?.asText()?.takeIf { it.isNotBlank() }?.let {
-                return "https://open.spotify.com/artist/$it"
-            }
-        }
-
-        return null
-    }
-
-    private fun spotifyArtistUriToUrl(uri: String?): String? {
-        if (uri == null) return null
-        val match = Regex("""^spotify:artist:([a-zA-Z0-9]+)$""").find(uri) ?: return null
-        return "https://open.spotify.com/artist/${match.groupValues[1]}"
     }
 }

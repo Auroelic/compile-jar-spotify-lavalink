@@ -70,7 +70,9 @@ class SpotifySourceManager(
         }
     }
 
-    private fun buildTrack(t: SpotifyTrackData, artworkUrl: String?): SpotifyMirroringAudioTrack {
+    // fallbackArtworkUrl is the album/playlist's own cover, used only when a
+    // track has no imageUrl of its own (e.g. per-track enrichment failed for it).
+    private fun buildTrack(t: SpotifyTrackData, fallbackArtworkUrl: String?): SpotifyMirroringAudioTrack {
         val info = AudioTrackInfo(
             t.title,
             t.artist,
@@ -78,7 +80,7 @@ class SpotifySourceManager(
             t.id,
             false,
             "https://open.spotify.com/track/${t.id}",
-            artworkUrl,
+            t.imageUrl ?: fallbackArtworkUrl,
             null
         )
         return SpotifyMirroringAudioTrack(info, t.artistUrl, provider, playerManager, this)
