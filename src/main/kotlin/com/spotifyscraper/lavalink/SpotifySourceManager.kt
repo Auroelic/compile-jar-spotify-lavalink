@@ -20,8 +20,10 @@ import java.io.DataOutput
  * Registering this as a Spring @Service is enough for Lavalink to pick it up as
  * an AudioSourceManager (see https://lavalink.dev/api/plugins). Meant to run
  * alongside LavaSrc: this only handles Spotify track/album/playlist URLs and
- * URIs via the no-auth embed-page trick, and does NOT do free-text search -
- * leave LavaSrc (or another source) handling everything else.
+ * URIs, resolved via the real Spotify Web API using a short-lived anonymous
+ * token minted from Spotify's embed page (see SpotifyTokenProvider /
+ * SpotifyApiClient) - no client id/secret needed. Does NOT do free-text
+ * search - leave LavaSrc (or another source) handling everything else.
  *
  * Config (application.yml):
  *   plugins:
@@ -45,7 +47,7 @@ class SpotifySourceManager(
             Regex("""^spotify:(track|album|playlist):([a-zA-Z0-9]+)$""")
     }
 
-    private val client = SpotifyEmbedClient(fetchTimeoutMs)
+    private val client = SpotifyApiClient(fetchTimeoutMs)
 
     override fun getSourceName() = "spotifyscraper"
 
