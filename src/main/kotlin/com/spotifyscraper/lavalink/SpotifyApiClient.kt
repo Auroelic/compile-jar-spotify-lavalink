@@ -35,34 +35,38 @@ data class SpotifyResolved(
 )
 
 /**
- * Resolves Spotify track/album/playlist URLs using two different strategies
- * depending on resource type:
+ * Resolves Spotify track/album/playlist URLs. ALL resource types go through
+ * embed-page scraping (props.pageProps.state.data.entity) as the *primary*
+ * source of truth - never api.spotify.com/v1 for the primary resolve. That
+ * public REST endpoint is meant for registered OAuth clients; hitting it
+ * with an anonymous token minted from the embed page gets 429'd reliably
+ * regardless of whether the token is fresh or reused (confirmed: minting a
+ * brand new token per call did not avoid the 429s), matching how every other
+ * embed-scraping tool in the wild (e.g. microlinkhq/spotify-url-info) avoids
+ * api.spotify.com/v1 for tracks entirely.
  *
- * - TRACK: goes through the real Spotify Web API (v1/tracks/{id}), authenticated
- *   with a short-lived anonymous access token minted from Spotify's embed page
- *   (see [SpotifyTokenProvider]). A standalone track's embed page stopped
- *   reliably exposing a populated trackList in __NEXT_DATA__, which is what
- *   broke the old scraper ("No playable tracks found" for every track), so
- *   tracks need the documented, stable Web API instead.
+ * - TRACK: the embed page's entity IS the track - name/artists/duration/
+ *   coverArt live directly on props.pageProps.state.data.entity (no
+ *   trackList wrapper for a single-track page). The old "No playable tracks
+ *   found for every track" failure was from looking for entity.trackList on
+ *   a track page, which doesn't exist there - it only exists on album/
+ *   playlist entities.
  *
- * - ALBUM / PLAYLIST: the track order/titles/durations are scraped directly
- *   from the embed page's __NEXT_DATA__ blob
- *   (props.pageProps.state.data.entity.trackList) - these embed pages are
- *   themselves a rendered track list and keep working fine. HOWEVER that
- *   trackList only ever exposes name/subtitle/duration/uri per item - no
- *   structured per-artist URL and no per-track cover art (confirmed against
- *   other embed-scraping tools' output shape, e.g. microlinkhq/spotify-url-info's
- *   toTrack()), so every track in an album/playlist would otherwise show the
- *   *album/playlist's* cover instead of its own, and no clickable artist link.
+ * - ALBUM / PLAYLIST: the track order/titles/durations are scraped from
+ *   entity.trackList, same as before.
  *
- *   To fill that in without paying one Web API call per track (which is what
- *   caused the original 429s), the scraped track ids are enriched with a
- *   *single* batched call to GET /v1/tracks?ids=... (Spotify allows up to 50
- *   ids per call) per ENRICH_BATCH_SIZE-sized chunk - e.g. a 200-track
- *   playlist costs 4 extra API calls total, not 200. If enrichment fails for
- *   any reason (network error, 429, etc.), resolution still succeeds with the
- *   scraped title/artist/duration and falls back to the album/playlist cover
- *   for imageUrl and no artistUrl, rather than failing the whole thing.
+ * Either way, the scraped entity/trackList only ever exposes name/subtitle/
+ * duration/uri per track - no structured per-artist URL and no per-track
+ * cover art (confirmed against other embed-scraping tools' output shape).
+ * To fill that in, scraped track ids are OPTIONALLY enriched with a batched
+ * call to GET /v1/tracks?ids=... (Spotify allows up to 50 ids per call) per
+ * ENRICH_BATCH_SIZE-sized chunk - e.g. a 200-track playlist costs 4 extra
+ * API calls total, not 200, and a single track costs exactly 1. This is a
+ * nice-to-have, not load-bearing: if enrichment fails for any reason
+ * (network error, 429, etc.), resolution still succeeds with the scraped
+ * title/artist/duration and falls back to the album/playlist/track's own
+ * embed cover for imageUrl and no artistUrl, rather than failing the whole
+ * thing - so a Web API outage or rate limit no longer breaks playback at all.
  */
 class SpotifyApiClient(private val timeoutMs: Long) {
 
@@ -86,28 +90,9 @@ class SpotifyApiClient(private val timeoutMs: Long) {
 
     fun resolve(type: String, id: String): SpotifyResolved {
         return when (type) {
-            "track" -> resolveTrackViaApi(id)
-            "album", "playlist" -> resolveViaEmbedScraping(type, id)
+            "track", "album", "playlist" -> resolveViaEmbedScraping(type, id)
             else -> throw SpotifyResolutionException("Unsupported Spotify resource type: $type")
         }
-    }
-
-    // ===================================================================
-    // TRACK: real Web API, authenticated with a fresh anonymous token
-    // ===================================================================
-
-    private fun resolveTrackViaApi(id: String): SpotifyResolved {
-        val track = apiGet("https://api.spotify.com/v1/tracks/$id")
-        val trackData = parseApiTrackNode(track)
-            ?: throw SpotifyResolutionException("No playable tracks found for track/$id")
-        return SpotifyResolved(
-            type = "track",
-            id = id,
-            title = trackData.title,
-            author = trackData.artist,
-            imageUrl = trackData.imageUrl,
-            tracks = listOf(trackData)
-        )
     }
 
     private fun parseApiTrackNode(node: JsonNode): SpotifyTrackData? {
@@ -183,8 +168,9 @@ class SpotifyApiClient(private val timeoutMs: Long) {
     }
 
     // ===================================================================
-    // ALBUM / PLAYLIST: scrape the embed page's __NEXT_DATA__, then enrich
-    // with per-track artist URL + cover art via a batched Web API call
+    // TRACK / ALBUM / PLAYLIST: scrape the embed page's __NEXT_DATA__, then
+    // optionally enrich with per-track artist URL + cover art via a batched
+    // Web API call (best-effort, never required for a successful resolve)
     // ===================================================================
 
     private fun resolveViaEmbedScraping(type: String, id: String): SpotifyResolved {
@@ -247,21 +233,27 @@ class SpotifyApiClient(private val timeoutMs: Long) {
 
         val fallbackImageUrl = extractBestImageUrlFromEmbed(entity.path("coverArt"))
 
-        val trackListNode = entity.path("trackList")
-        var tracks = if (trackListNode.isArray) {
-            trackListNode.mapNotNull { item ->
-                val uri = item.get("uri")?.asText() ?: return@mapNotNull null
-                SpotifyTrackData(
-                    id = uri.substringAfterLast(':'),
-                    title = item.get("title")?.asText() ?: "Unknown title",
-                    artist = item.get("subtitle")?.asText() ?: "Unknown artist",
-                    artistUrl = null, // not present in the embed page's trackList items - filled in below
-                    imageUrl = null,  // ditto - the album/playlist's own cover is used as a fallback
-                    durationMs = item.get("duration")?.asLong() ?: 0L
-                )
-            }
+        var tracks: List<SpotifyTrackData> = if (type == "track") {
+            // A track's embed page has no trackList - the entity itself IS the
+            // track, with name/artists/duration directly on it.
+            listOf(parseEmbedTrackEntity(entity, fallbackId = id))
         } else {
-            emptyList()
+            val trackListNode = entity.path("trackList")
+            if (trackListNode.isArray) {
+                trackListNode.mapNotNull { item ->
+                    val uri = item.get("uri")?.asText() ?: return@mapNotNull null
+                    SpotifyTrackData(
+                        id = uri.substringAfterLast(':'),
+                        title = item.get("title")?.asText() ?: "Unknown title",
+                        artist = item.get("subtitle")?.asText() ?: "Unknown artist",
+                        artistUrl = null, // not present in the embed page's trackList items - filled in below
+                        imageUrl = null,  // ditto - the album/playlist's own cover is used as a fallback
+                        durationMs = item.get("duration")?.asLong() ?: 0L
+                    )
+                }
+            } else {
+                emptyList()
+            }
         }
 
         if (tracks.isEmpty()) {
@@ -318,6 +310,37 @@ class SpotifyApiClient(private val timeoutMs: Long) {
         }
 
         return tracks.map { enrichedById[it.id] ?: it }
+    }
+
+    /**
+     * Parses a track embed page's entity node directly. Unlike album/playlist
+     * entities, a track entity has no trackList - name/artists/duration sit
+     * right on the entity itself. artistUrl/imageUrl are left null here (the
+     * embed page doesn't expose a structured per-artist URL or per-track
+     * cover separate from the entity's own coverArt); enrichTracksViaApi
+     * fills those in afterwards on a best-effort basis. fallbackId is the id
+     * we were asked to resolve, used directly rather than re-parsed from the
+     * entity's uri so a missing/differently-shaped uri field can't break this.
+     */
+    private fun parseEmbedTrackEntity(entity: JsonNode, fallbackId: String): SpotifyTrackData {
+        val title = entity.get("name")?.asText() ?: "Unknown title"
+        val artistsNode = entity.path("artists")
+        val artist = if (artistsNode.isArray && artistsNode.size() > 0) {
+            artistsNode.joinToString(", ") { it.path("name").asText("") }.ifBlank { "Unknown artist" }
+        } else {
+            "Unknown artist"
+        }
+        val durationMs = entity.get("duration")?.asLong()
+            ?: entity.get("duration_ms")?.asLong()
+            ?: 0L
+        return SpotifyTrackData(
+            id = fallbackId,
+            title = title,
+            artist = artist,
+            artistUrl = null,
+            imageUrl = null,
+            durationMs = durationMs
+        )
     }
 
     /**
