@@ -16,21 +16,14 @@ yang sudah ada di HTML mentah halaman embed Spotify.
 2. **Audio Spotify sendiri tetap nggak bisa diputar langsung** (DRM). Sama
    kayak LavaSrc, plugin ini cuma ambil metadata (judul/artis/durasi) dari
    Spotify, lalu pas lagu beneran diputar, dia nyari versi yang bisa diputar
-   lewat provider yang lo set (default: `ytsearch:%QUERY%`).
+   lewat `providers` yang lo set (default: Deezer dulu, lalu YouTube).
 3. **Belum nge-cover artist/episode/show/podcast** — cuma track, album,
    playlist. Bentuk data buat tipe lain kemungkinan beda struktur dan belum
    saya implementasikan.
-4. **Saya nggak bisa compile-test kode Kotlin ini di sandbox saya** (nggak
-   ada akses ke Maven Central / repo Lavalink dari sandbox, beda sama waktu
-   saya benerin scraper Node.js lo yang bisa langsung saya jalanin & test).
-   Jadi build pertama lewat GitHub Actions ini adalah tes nyata yang
-   pertama. Saya udah nulis kodenya seteliti mungkin berdasarkan dokumentasi
-   resmi Lavalink plugin API + pola yang dipakai LavaSrc sendiri, tapi kalau
-   ada **compile error soal signature** (`AudioSourceManager`, konstruktor
-   `AudioTrackInfo`, dll), kemungkinan besar itu karena versi Lavaplayer di
-   `apiVersion` lo beda dari yang saya asumsikan — buka source code
-   `SpotifySourceManager.java` di [repo LavaSrc](https://github.com/topi314/LavaSrc)
-   sebagai pembanding versi yang persis sama dengan yang lo pakai.
+4. **Sudah di-compile & dites** dengan `apiVersion = "4.0.7"` (JDK 17). Kalau
+   server Lavalink lo versinya beda jauh dan muncul compile error soal
+   signature (`AudioSourceManager`, `AudioTrackInfo`, dll), sesuaikan
+   `apiVersion` di `build.gradle.kts`.
 
 Kalau batasan #1 dan #3 bikin ini kurang cocok buat kebutuhan lo, bilang aja
 — saya bisa bantu evaluasi ulang pendekatannya.
@@ -41,7 +34,14 @@ Kalau batasan #1 dan #3 bikin ini kurang cocok buat kebutuhan lo, bilang aja
 plugins:
   spotifyscraper:
     fetch-timeout-ms: 10000        # timeout fetch ke open.spotify.com
-    provider: "ytsearch:%QUERY%"   # dipakai buat cari versi yang bisa diputar
+    # Urutan sumber audio saat lagu diputar: Deezer -> YouTube Music -> YouTube.
+    # dzsearch butuh LavaSrc dengan source Deezer aktif.
+    # Hasil karaoke/instrumental/cover/nightcore/sped up/dll otomatis ditolak,
+    # upload resmi (channel artis, "- Topic", VEVO) diutamakan.
+    providers: "dzsearch:%QUERY%,ytmsearch:%QUERY%,ytsearch:%QUERY%"
+    duration-tolerance-ms: 10000   # hasil Deezer dianggap cocok kalau selisih durasi <= 10 detik
+    enrich-tracks: true            # album/playlist: judul, artis & cover diambil per lagu
+    enrich-concurrency: 8          # jumlah halaman lagu yang diambil paralel
 ```
 
 Kalau mau LavaSrc tetap pegang Spotify search (`spsearch:`) sementara plugin

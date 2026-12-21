@@ -20,21 +20,29 @@ import java.io.DataOutput
  * Registering this as a Spring @Service is enough for Lavalink to pick it up as
  * an AudioSourceManager (see https://lavalink.dev/api/plugins). Meant to run
  * alongside LavaSrc: this only handles Spotify track/album/playlist URLs and
- * URIs, resolved via the real Spotify Web API using a short-lived anonymous
- * token minted from Spotify's embed page (see SpotifyTokenProvider /
- * SpotifyApiClient) - no client id/secret needed. Does NOT do free-text
- * search - leave LavaSrc (or another source) handling everything else.
+ * URIs, resolved by scraping Spotify's public embed pages (see
+ * SpotifyApiClient) - no client id/secret needed. For albums/playlists every
+ * track gets its OWN title/artist/cover from its own track embed page.
+ * Does NOT do free-text search - leave LavaSrc (or another source) handling
+ * everything else.
  *
  * Config (application.yml):
  *   plugins:
  *     spotifyscraper:
  *       fetch-timeout-ms: 10000
- *       provider: "ytsearch:%QUERY%"
+ *       # Tried in order when a track is played; first match wins.
+ *       providers: "dzsearch:%QUERY%,ytmsearch:%QUERY%,ytsearch:%QUERY%"
+ *       duration-tolerance-ms: 10000  # non-last providers must match Spotify's duration within this
+ *       enrich-tracks: true        # per-track cover/artist for albums & playlists
+ *       enrich-concurrency: 8      # parallel track-page fetches
  */
 @Service
 class SpotifySourceManager(
     @Value("\${plugins.spotifyscraper.fetch-timeout-ms:10000}") fetchTimeoutMs: Long,
-    @Value("\${plugins.spotifyscraper.provider:ytsearch:%QUERY%}") private val provider: String,
+    @Value("\${plugins.spotifyscraper.providers:dzsearch:%QUERY%,ytmsearch:%QUERY%,ytsearch:%QUERY%}") providersRaw: String,
+    @Value("\${plugins.spotifyscraper.duration-tolerance-ms:10000}") private val durationToleranceMs: Long,
+    @Value("\${plugins.spotifyscraper.enrich-tracks:true}") enrichTracks: Boolean,
+    @Value("\${plugins.spotifyscraper.enrich-concurrency:8}") enrichConcurrency: Int,
     @Lazy private val playerManager: AudioPlayerManager
 ) : AudioSourceManager {
 
@@ -47,7 +55,12 @@ class SpotifySourceManager(
             Regex("""^spotify:(track|album|playlist):([a-zA-Z0-9]+)$""")
     }
 
-    private val client = SpotifyApiClient(fetchTimeoutMs)
+    private val providers: List<String> = providersRaw.split(',')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .ifEmpty { listOf("ytsearch:%QUERY%") }
+
+    private val client = SpotifyApiClient(fetchTimeoutMs, enrichConcurrency, enrichTracks)
 
     override fun getSourceName() = "spotifyscraper"
 
@@ -70,8 +83,8 @@ class SpotifySourceManager(
         }
     }
 
-    // fallbackArtworkUrl is the album/playlist's own cover, used only when a
-    // track has no imageUrl of its own (e.g. per-track enrichment failed for it).
+    // fallbackArtworkUrl is the album/playlist's own cover, used ONLY when that
+    // specific track's own cover could not be fetched.
     private fun buildTrack(t: SpotifyTrackData, fallbackArtworkUrl: String?): SpotifyMirroringAudioTrack {
         val info = AudioTrackInfo(
             t.title,
@@ -83,7 +96,7 @@ class SpotifySourceManager(
             t.imageUrl ?: fallbackArtworkUrl,
             null
         )
-        return SpotifyMirroringAudioTrack(info, t.artistUrl, provider, playerManager, this)
+        return SpotifyMirroringAudioTrack(info, t.artistUrl, providers, durationToleranceMs, playerManager, this)
     }
 
     override fun isTrackEncodable(track: AudioTrack) = true
@@ -98,8 +111,10 @@ class SpotifySourceManager(
 
     override fun decodeTrack(trackInfo: AudioTrackInfo, input: DataInput): AudioTrack {
         val artistUrl = input.readUTF().ifEmpty { null }
-        return SpotifyMirroringAudioTrack(trackInfo, artistUrl, provider, playerManager, this)
+        return SpotifyMirroringAudioTrack(trackInfo, artistUrl, providers, durationToleranceMs, playerManager, this)
     }
 
-    override fun shutdown() {}
+    override fun shutdown() {
+        client.shutdown()
+    }
 }
