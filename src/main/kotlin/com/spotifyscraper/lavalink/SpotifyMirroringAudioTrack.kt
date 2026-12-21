@@ -49,7 +49,10 @@ class SpotifyMirroringAudioTrack(
     private val meta = trackInfo
 
     override fun process(executor: LocalAudioTrackExecutor) {
-        val searchText = "${meta.author} - ${meta.title}"
+        // Search with the primary artist only: "Lady Gaga, Bruno Mars - X" makes
+        // Deezer return only covers/karaoke, "Lady Gaga - X" returns the original.
+        val primaryArtist = meta.author.split(",", "&").first().trim().ifEmpty { meta.author }
+        val searchText = "$primaryArtist - ${meta.title}"
         val errors = mutableListOf<String>()
 
         for ((index, template) in providers.withIndex()) {
@@ -57,7 +60,8 @@ class SpotifyMirroringAudioTrack(
             val query = template
                 .replace("%QUERY%", searchText)
                 .replace("%TITLE%", meta.title)
-                .replace("%ARTIST%", meta.author)
+                .replace("%ARTISTS%", meta.author)
+                .replace("%ARTIST%", primaryArtist)
 
             val candidates = try {
                 search(query)

@@ -31,7 +31,8 @@ object MirrorMatcher {
         "how to play", "chords", "reaction", "parody", "fan made", "fanmade", "ai cover", "loop",
         "1 hour", "10 hours", "extended", "edit audio", "midi", "synthesia", "ringtone",
         "versi koplo", "koplo", "dangdut version", "lirik dan chord", "performance", "talk show",
-        "live session", "showcase", "medley"
+        "live session", "showcase", "medley", "originally", "originally by", "8 bit", "8bit",
+        "emulation", "melody", "lower key", "higher key", "sing along", "singalong"
     )
 
     fun pick(
@@ -68,7 +69,19 @@ object MirrorMatcher {
 
             val normTitle = normalize(c.title)
             val normAuthor = normalize(c.author)
+            val authorIsArtist = artists.any { normAuthor.contains(it) } ||
+                artistWords.any { containsWord(normAuthor, it) }
+            val titleHasArtist = artists.any { normTitle.contains(it) } ||
+                artistWords.any { containsWord(normTitle, it) }
+
+            // Non-final providers (Deezer, YouTube Music) list the real performer in
+            // the author field, so require it to be the Spotify artist - this is what
+            // rejects plain-titled piano/instrumental/cover uploads ("SirTeclas",
+            // "FKJ", "Postmodern Jukebox", ...).
+            if (strict && !authorIsArtist) return@mapIndexedNotNull null
+
             var score = 0.0
+            if (!authorIsArtist && !titleHasArtist) score -= 3.0
 
             // Uploaded by the artist themselves / official auto-generated channels.
             if (artists.any { normAuthor.contains(it) }) score += 4.0
