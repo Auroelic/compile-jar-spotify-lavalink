@@ -27,8 +27,16 @@ dependencies {
     // (dipakai oleh dev.arbjerg.lavalink:protocol, termasuk AudioPluginInfoModifier
     // API), jadi cukup compileOnly di sini juga.
     compileOnly("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
+
+    // Lavalink itself is written in Kotlin, so the stdlib is already on the
+    // server's classpath - don't bundle it (keeps the jar ~1.7 MB smaller).
+    compileOnly(kotlin("stdlib"))
 }
 
 kotlin {
     jvmToolchain(17)
+    compilerOptions {
+        // Smaller bytecode: skip Kotlin's generated runtime null-check calls.
+        freeCompilerArgs.addAll("-Xno-param-assertions", "-Xno-call-assertions", "-Xno-receiver-assertions")
+    }
 }
